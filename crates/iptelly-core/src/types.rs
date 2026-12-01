@@ -127,6 +127,19 @@ pub struct Source {
     pub include_live: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub include_vod: Option<bool>,
+    // The local IP address the source's traffic binds to, in place of the
+    // one in Settings > Network interface. Unset uses that setting, and
+    // utils::SYSTEM_INTERFACE lets the system pick whatever it says.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub network_interface: Option<String>,
+    // Stalker: the MAC address the portal knows the account by, and the
+    // serial number and device ID to send in place of the ones made from it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mac_address: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub serial_number: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_id: Option<String>,
 }
 
 impl Source {
@@ -191,10 +204,10 @@ pub struct Settings {
     // Recording always uses mpv regardless of this.
     pub player: Option<String>,
     pub vlc_params: Option<String>,
-    // A literal local IP address (not an interface name) every outgoing
-    // HTTP request (playlists, EPG, downloads) binds to - see
-    // utils::new_http_client_builder(). mpv also gets told to use it for
-    // stream traffic itself (see mpv.rs).
+    // A literal local IP address (not an interface name) outgoing traffic
+    // binds to: HTTP requests (playlists, EPG, downloads, images) and the
+    // streams mpv and ffmpeg open. A source's own network_interface takes
+    // its place for that source - see utils::local_address().
     pub network_interface: Option<String>,
     // Skips loading channel/movie/series poster images and EPG data.
     pub lightweight_mode: Option<bool>,

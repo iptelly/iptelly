@@ -7,7 +7,9 @@ use std::time::Duration;
 use anyhow::Result;
 use chrono::{Datelike, Local, NaiveDate, TimeZone};
 use iptelly_core::types::{NetworkInterface, Settings, Source};
-use iptelly_core::{app_data, settings, share, sort_type, source_type, sql, utils, xmltv, xtream};
+use iptelly_core::{
+    app_data, settings, share, sort_type, source_type, sql, stalker, utils, xmltv, xtream,
+};
 use slint::{ComponentHandle, ModelRc, SharedString, Timer, TimerMode, VecModel};
 
 use crate::{AppWindow, SettingsState, SourceAction, SourceItem, dialog, file_name};
@@ -22,6 +24,11 @@ struct Page {
     // The IP behind each entry of the interfaces combo box ("" = system
     // default).
     interface_ips: Vec<String>,
+    // The network interfaces found when the page was last shown or refreshed.
+    detected: Vec<NetworkInterface>,
+    // The IP behind each entry of the edited source's interfaces combo box
+    // ("" = same as Settings).
+    edit_interface_ips: Vec<String>,
     sources: Vec<Source>,
     expiries: HashMap<i64, i64>,
     timezones: HashMap<i64, String>,
@@ -328,12 +335,15 @@ fn show_interfaces(window: &AppWindow, interfaces: Vec<NetworkInterface>) {
             .as_ref()
             .and_then(|s| s.network_interface.clone())
     });
-    let mut labels: Vec<SharedString> = vec!["System default".into()];
+    let mut labels: Vec<SharedString> = vec![SYSTEM_DEFAULT.into()];
     let mut ips = vec![String::new()];
-    for interface in interfaces {
-        labels.push(format!("{} ({})", interface.name, interface.ip).into());
-        ips.push(interface.ip);
+    for interface in &interfaces {
+        labels.push(interface_label(interface).into());
+        ips.push(interface.ip.clone());
     }
+    with_page(|page| page.detected = interfaces);
+    // The sources' tiles name their interfaces from the detected list.
+    refresh_tiles(window);
     let mut warning = String::new();
     if let Some(saved) = saved.filter(|ip| !ips.contains(ip)) {
         // Keep the saved address selectable, so saving other settings
@@ -355,6 +365,47 @@ fn show_interfaces(window: &AppWindow, interfaces: Vec<NetworkInterface>) {
     state.set_interfaces(ModelRc::new(VecModel::from(labels)));
     state.set_interface(selected as i32);
     state.set_interface_warning(warning.into());
+}
+
+fn interface_label(interface: &NetworkInterface) -> String {
+    format!("{} ({})", interface.name, interface.ip)
+}
+
+/// How a source's network interface shows on its tile.
+fn source_interface_label(detected: &[NetworkInterface], saved: Option<&str>) -> String {
+    match saved {
+        None => SAME_AS_SETTINGS.to_string(),
+        Some(utils::SYSTEM_INTERFACE) => SYSTEM_DEFAULT.to_string(),
+        Some(ip) => detected
+            .iter()
+            .find(|interface| interface.ip == ip)
+            .map(interface_label)
+            .unwrap_or_else(|| format!("{ip} (not found)")),
+    }
+}
+
+const SAME_AS_SETTINGS: &str = "Same as Settings";
+const SYSTEM_DEFAULT: &str = "System default";
+
+/// The choices for a source's network interface, with the value behind
+/// each ("" = same as Settings, utils::SYSTEM_INTERFACE = system default,
+/// else an IP). A saved address that isn't connected stays in the list, so
+/// saving the source's other fields keeps it.
+fn source_interface_choices(
+    detected: &[NetworkInterface],
+    saved: Option<&str>,
+) -> (Vec<SharedString>, Vec<String>) {
+    let mut labels: Vec<SharedString> = vec![SAME_AS_SETTINGS.into(), SYSTEM_DEFAULT.into()];
+    let mut ips = vec![String::new(), utils::SYSTEM_INTERFACE.to_string()];
+    for interface in detected {
+        labels.push(interface_label(interface).into());
+        ips.push(interface.ip.clone());
+    }
+    if let Some(saved) = saved.filter(|ip| !ips.iter().any(|known| known == ip)) {
+        labels.push(format!("{saved} (not found)").into());
+        ips.push(saved.to_string());
+    }
+    (labels, ips)
 }
 
 fn optional(text: &str) -> Option<String> {
@@ -444,7 +495,11 @@ fn set_pin(window: &AppWindow) {
         return;
     }
     crate::spawn(
-        crate::blocking(move || settings::set_adult_pin(Some(pin))),
+        async move {
+            crate::blocking(move || settings::set_adult_pin(Some(pin))).await?;
+            iptelly_core::api::lock_adult_content(&crate::STATE).await;
+            Ok(())
+        },
         |window, result| match result {
             Ok(()) => {
                 let state = window.global::<SettingsState>();
@@ -461,6 +516,31 @@ fn set_pin(window: &AppWindow) {
 
 /// Runs a long operation with the page's buttons disabled, then toasts how
 /// it went and reloads the sources (their "Refreshed" times may change).
+/// Saves an edited source, then refreshes it when `refresh` is set (its
+/// playlist link changed to one that loads more).
+fn save_source(window: &AppWindow, source: Source, refresh: bool) {
+    window.global::<SettingsState>().set_editing(-1);
+    if !refresh {
+        run(
+            "",
+            crate::blocking(move || sql::update_source(source)),
+            "Source updated",
+            "Failed to update the source",
+        );
+        return;
+    }
+    let saved = source.clone();
+    run(
+        "Refreshing...",
+        async move {
+            crate::blocking(move || sql::update_source(saved)).await?;
+            utils::refresh_source(source).await
+        },
+        "Source updated and refreshed",
+        "Failed to update the source",
+    );
+}
+
 fn run<F>(start_message: &'static str, future: F, success: &'static str, failure: &'static str)
 where
     F: Future<Output = Result<()>> + Send + 'static,
@@ -542,6 +622,9 @@ fn refresh_tiles(window: &AppWindow) {
                         .into(),
                     username: s.username.clone().unwrap_or_default().into(),
                     password: s.password.clone().unwrap_or_default().into(),
+                    mac_address: s.mac_address.clone().unwrap_or_default().into(),
+                    serial_number: s.serial_number.clone().unwrap_or_default().into(),
+                    device_id: s.device_id.clone().unwrap_or_default().into(),
                     expires: page
                         .expiries
                         .get(&id)
@@ -556,6 +639,11 @@ fn refresh_tiles(window: &AppWindow) {
                         .unwrap_or_default()
                         .into(),
                     use_tvg_id: s.use_tvg_id == Some(true),
+                    interface: source_interface_label(
+                        &page.detected,
+                        s.network_interface.as_deref(),
+                    )
+                    .into(),
                     refreshed: s
                         .last_updated
                         .map(|t| time_ago(t, now))
@@ -576,6 +664,7 @@ fn type_name(source_type: u8) -> &'static str {
         source_type::M3U => "M3U file",
         source_type::M3U_LINK => "M3U URL",
         source_type::XTREAM => "Xtream",
+        source_type::STALKER => "Stalker",
         _ => "Custom",
     }
 }
@@ -696,6 +785,9 @@ fn source_action(window: &AppWindow, index: usize, action: SourceAction) {
             );
             state.set_edit_username(source.username.clone().unwrap_or_default().into());
             state.set_edit_password(source.password.clone().unwrap_or_default().into());
+            state.set_edit_mac_address(source.mac_address.clone().unwrap_or_default().into());
+            state.set_edit_serial_number(source.serial_number.clone().unwrap_or_default().into());
+            state.set_edit_device_id(source.device_id.clone().unwrap_or_default().into());
             state.set_edit_epg_url(source.epg_url.clone().unwrap_or_default().into());
             state.set_edit_epg_retention(
                 source
@@ -705,6 +797,14 @@ fn source_action(window: &AppWindow, index: usize, action: SourceAction) {
                     .into(),
             );
             state.set_edit_use_tvg_id(source.use_tvg_id == Some(true));
+            let saved = source.network_interface.as_deref();
+            let (labels, ips) = with_page(|page| source_interface_choices(&page.detected, saved));
+            let selected = saved
+                .and_then(|saved| ips.iter().position(|ip| ip == saved))
+                .unwrap_or(0);
+            with_page(|page| page.edit_interface_ips = ips);
+            state.set_edit_interfaces(ModelRc::new(VecModel::from(labels)));
+            state.set_edit_interface(selected as i32);
             state.set_editing(index as i32);
         }
         SourceAction::Cancel => state.set_editing(-1),
@@ -721,7 +821,7 @@ fn source_action(window: &AppWindow, index: usize, action: SourceAction) {
             edited.url = optional(&state.get_edit_url());
             if matches!(
                 source.source_type,
-                source_type::M3U_LINK | source_type::XTREAM
+                source_type::M3U_LINK | source_type::XTREAM | source_type::STALKER
             ) {
                 edited.url_2 = optional(&state.get_edit_url_2());
                 edited.url_3 = optional(&state.get_edit_url_3());
@@ -734,6 +834,20 @@ fn source_action(window: &AppWindow, index: usize, action: SourceAction) {
                 edited.password = optional(&state.get_edit_password());
                 crate::setup::tidy_servers(&mut edited);
             }
+            if source.source_type == source_type::STALKER {
+                let Some(mac) = stalker::normalize_mac(&state.get_edit_mac_address()) else {
+                    crate::dialog::inform(
+                        window,
+                        "That isn't a MAC address",
+                        "A MAC address is 12 letters and numbers, usually in pairs like \
+                         00:1A:79:12:34:AB.",
+                    );
+                    return;
+                };
+                edited.mac_address = Some(mac);
+                edited.serial_number = optional(&state.get_edit_serial_number());
+                edited.device_id = optional(&state.get_edit_device_id());
+            }
             edited.epg_url = optional(&state.get_edit_epg_url());
             edited.epg_retention_days = state
                 .get_edit_epg_retention()
@@ -744,16 +858,24 @@ fn source_action(window: &AppWindow, index: usize, action: SourceAction) {
             if matches!(source.source_type, source_type::M3U | source_type::M3U_LINK) {
                 edited.use_tvg_id = Some(state.get_edit_use_tvg_id());
             }
-            state.set_editing(-1);
-            run(
-                "",
-                crate::blocking(move || sql::update_source(edited)),
-                "Source updated",
-                "Failed to update the source",
-            );
+            edited.network_interface = with_page(|page| {
+                page.edit_interface_ips
+                    .get(state.get_edit_interface() as usize)
+                    .cloned()
+                    .filter(|ip| !ip.is_empty())
+            });
+            if crate::setup::has_basic_playlist(&edited) {
+                // Cancelling the question leaves the source being edited.
+                crate::setup::offer_extended_playlist(window, edited, save_source);
+            } else {
+                save_source(window, edited, false);
+            }
         }
         SourceAction::Refresh => {
-            if source.source_type == source_type::XTREAM {
+            if matches!(
+                source.source_type,
+                source_type::XTREAM | source_type::STALKER
+            ) {
                 crate::home::clear_series_cache();
             }
             run(

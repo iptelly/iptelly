@@ -5,9 +5,9 @@ use anyhow::{Context, Result};
 use tokio::sync::Mutex;
 
 use crate::{
-    mpv, settings, sql,
-    types::{AppState, Channel, CustomChannel, EPG, Filters, Group},
-    utils, vlc, xmltv,
+    mpv, settings, sql, stalker,
+    types::{AppState, Channel, CustomChannel, EPG, Filters, Group, SeriesEpisode},
+    utils, vlc, xmltv, xtream,
 };
 
 pub async fn play(
@@ -41,8 +41,42 @@ pub async fn verify_adult_pin(pin: &str, state: &Mutex<AppState>) -> Result<bool
     Ok(correct)
 }
 
+/// Whether the PIN was entered since the app started (or adult content was
+/// last locked).
+pub async fn adult_unlocked(state: &Mutex<AppState>) -> bool {
+    state.lock().await.adult_unlocked
+}
+
 pub async fn lock_adult_content(state: &Mutex<AppState>) {
     state.lock().await.adult_unlocked = false;
+}
+
+/// The id a series' seasons and episodes are stored under. An Xtream series
+/// keeps its provider's id in its url; a Stalker one is known by its link.
+pub fn series_id(channel: &Channel) -> Option<u64> {
+    let url = channel.url.as_deref()?;
+    if stalker::is_link(url) {
+        Some(stalker::series_key(url))
+    } else {
+        url.parse().ok()
+    }
+}
+
+/// Loads a series' seasons and episodes, if they haven't been already.
+pub async fn get_episodes(channel: Channel) -> Result<()> {
+    if channel.url.as_deref().is_some_and(stalker::is_link) {
+        stalker::get_episodes(channel).await
+    } else {
+        xtream::get_episodes(channel).await
+    }
+}
+
+/// Every episode of a series across its seasons, for "Download series".
+pub async fn get_series_episodes_for_download(channel: Channel) -> Result<Vec<SeriesEpisode>> {
+    let series_id = series_id(&channel).context("invalid series id")?;
+    let source_id = channel.source_id.context("no source id")?;
+    get_episodes(channel).await?;
+    sql::get_series_episodes(source_id, series_id)
 }
 
 pub fn add_custom_channel(channel: CustomChannel) -> Result<()> {

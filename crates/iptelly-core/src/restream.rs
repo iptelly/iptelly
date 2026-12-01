@@ -65,7 +65,7 @@ fn start_ffmpeg_listening(channel: Channel, restream_dir: PathBuf) -> Result<Chi
     if headers.ignore_ssl == Some(true) {
         command.args(["-tls_verify", "0"]);
     }
-    if let Some(address) = settings.network_interface {
+    if let Some(address) = crate::utils::local_address(source.as_ref(), &settings) {
         command.arg("-local_addr").arg(address);
     }
     command.args([
@@ -286,7 +286,7 @@ fn get_ips(port: u16) -> Result<Vec<String>> {
 }
 
 async fn get_wan_ip(port: u16) -> Result<String> {
-    let client = crate::utils::new_http_client_builder()?.build()?;
+    let client = crate::utils::new_http_client_builder(None)?.build()?;
     Ok(format!(
         "http://{}:{port}/stream.m3u8",
         client.get(WAN_IP_API).send().await?.text().await?

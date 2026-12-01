@@ -8,7 +8,7 @@ component TypeButton inherits Rectangle {
     property <bool> active: SetupState.source-type == source-type;
 
     height: 36px;
-    min-width: max(100px, label-text.preferred-width + 24px);
+    min-width: max(84px, label-text.preferred-width + 24px);
     border-radius: Theme.radius-sm;
     background: active ? Theme.accent : touch.has-hover ? Theme.surface-3 : Theme.surface-2;
 
@@ -36,9 +36,12 @@ export component SetupView inherits Rectangle {
     background: Theme.bg-base;
 
     property <int> type: SetupState.source-type;
+    // Playlists with a server or portal address and backups for it.
+    property <bool> has-url: type == 1 || type == 2 || type == 5;
     property <bool> valid: (type == 4 || SetupState.name != "") && !SetupState.name-taken
         && (type != 1 || SetupState.url != "")
-        && (type != 2 || (SetupState.url != "" && SetupState.username != "" && SetupState.password != ""));
+        && (type != 2 || (SetupState.url != "" && SetupState.username != "" && SetupState.password != ""))
+        && (type != 5 || (SetupState.url != "" && SetupState.mac-address != ""));
 
     if SetupState.can-go-back: Rectangle {
         x: 16px;
@@ -69,6 +72,12 @@ export component SetupView inherits Rectangle {
             horizontal-alignment: center;
             color: Theme.text-secondary;
         }
+        if SetupState.progress != "": Text {
+            text: SetupState.progress;
+            horizontal-alignment: center;
+            color: Theme.text-secondary;
+            font-size: 13px;
+        }
     }
 
     if !SetupState.loading: HorizontalLayout {
@@ -92,6 +101,7 @@ export component SetupView inherits Rectangle {
                 TypeButton { label: "M3U File"; source-type: 0; }
                 TypeButton { label: "M3U URL"; source-type: 1; }
                 TypeButton { label: "Xtream"; source-type: 2; }
+                TypeButton { label: "Stalker"; source-type: 5; }
                 TypeButton { label: "Custom"; source-type: 3; }
                 TypeButton { label: "Custom Import"; source-type: 4; }
             }
@@ -110,19 +120,38 @@ export component SetupView inherits Rectangle {
                 }
             }
 
-            if type == 1 || type == 2: Field {
-                label: type == 2 ? "URL (e.g. http://provider.com:8080)" : "URL";
+            if has-url: Field {
+                label: type == 2 ? "URL (e.g. http://provider.com:8080)"
+                    : type == 5 ? "Portal URL (e.g. http://provider.com:8080/c/)" : "URL";
                 LineEdit { text <=> SetupState.url; }
             }
 
-            if type == 1 || type == 2: Field {
+            if has-url: Field {
                 label: "Backup URL 1 (optional, used when the URL doesn't work)";
                 LineEdit { text <=> SetupState.url-2; }
             }
 
-            if type == 1 || type == 2: Field {
+            if has-url: Field {
                 label: "Backup URL 2 (optional)";
                 LineEdit { text <=> SetupState.url-3; }
+            }
+
+            if type == 5: Field {
+                label: "MAC address (the one your provider registered)";
+                LineEdit {
+                    placeholder-text: "00:1A:79:00:00:00";
+                    text <=> SetupState.mac-address;
+                }
+            }
+
+            if type == 5: Field {
+                label: "Serial number (optional, only if the portal checks it)";
+                LineEdit { text <=> SetupState.serial-number; }
+            }
+
+            if type == 5: Field {
+                label: "Device ID (optional, only if the portal checks it)";
+                LineEdit { text <=> SetupState.device-id; }
             }
 
             if type == 2: Field {
@@ -138,15 +167,15 @@ export component SetupView inherits Rectangle {
                 }
             }
 
-            if type == 1 || type == 2: Field {
+            if has-url: Field {
                 label: "User-Agent (optional)";
                 LineEdit {
-                    placeholder-text: "IPTelly";
+                    placeholder-text: type == 5 ? "A MAG box's" : "IPTelly";
                     text <=> SetupState.user-agent;
                 }
             }
 
-            if type <= 2: Field {
+            if type <= 2 || type == 5: Field {
                 label: "Custom EPG URL (optional, XMLTV)";
                 LineEdit { text <=> SetupState.epg-url; }
             }
@@ -161,7 +190,7 @@ export component SetupView inherits Rectangle {
                 Button {
                     primary: true;
                     enabled: root.valid;
-                    text: type == 0 ? "Select file" : type == 1 ? "Fetch" : type == 2 ? "Login" : type == 3 ? "Add custom source" : "Import custom source";
+                    text: type == 0 ? "Select file" : type == 1 ? "Fetch" : type == 2 || type == 5 ? "Login" : type == 3 ? "Add custom source" : "Import custom source";
                     clicked => { SetupState.submit(); }
                 }
             }

@@ -68,6 +68,8 @@ component SourceTile inherits Rectangle {
     in property <int> index;
     property <bool> editing: SettingsState.editing == index;
     property <int> type: source.source-type;
+    // M3U links, Xtream and Stalker: a server, with backups.
+    property <bool> has-servers: type == 1 || type == 2 || type == 5;
     property <bool> has-epg: source.epg-url != "" || type == 2;
     property <bool> show-password: false;
 
@@ -139,16 +141,16 @@ component SourceTile inherits Rectangle {
             LineEdit { text <=> SettingsState.edit-url; }
         }
 
-        if !editing && (type == 1 || type == 2) && source.url-2 != "": InfoRow { label: "Backup URL 1"; value: source.url-2; }
-        if editing && (type == 1 || type == 2): EditRow {
+        if !editing && has-servers && source.url-2 != "": InfoRow { label: "Backup URL 1"; value: source.url-2; }
+        if editing && has-servers: EditRow {
             label: "Backup URL 1";
             LineEdit {
                 placeholder-text: "Optional";
                 text <=> SettingsState.edit-url-2;
             }
         }
-        if !editing && (type == 1 || type == 2) && source.url-3 != "": InfoRow { label: "Backup URL 2"; value: source.url-3; }
-        if editing && (type == 1 || type == 2): EditRow {
+        if !editing && has-servers && source.url-3 != "": InfoRow { label: "Backup URL 2"; value: source.url-3; }
+        if editing && has-servers: EditRow {
             label: "Backup URL 2";
             LineEdit {
                 placeholder-text: "Optional";
@@ -156,11 +158,14 @@ component SourceTile inherits Rectangle {
             }
         }
 
-        if (type == 1 || type == 2) && !editing: InfoRow { label: "User-agent"; value: source.user-agent == "" ? "IPTelly" : source.user-agent; }
-        if (type == 1 || type == 2) && editing: EditRow {
+        if has-servers && !editing: InfoRow {
+            label: "User-agent";
+            value: source.user-agent != "" ? source.user-agent : type == 5 ? "A MAG box's" : "IPTelly";
+        }
+        if has-servers && editing: EditRow {
             label: "User-agent";
             LineEdit {
-                placeholder-text: "IPTelly";
+                placeholder-text: type == 5 ? "A MAG box's" : "IPTelly";
                 text <=> SettingsState.edit-user-agent;
             }
         }
@@ -169,6 +174,16 @@ component SourceTile inherits Rectangle {
         if editing: EditRow {
             label: "Stream user-agent";
             LineEdit { text <=> SettingsState.edit-stream-user-agent; }
+        }
+
+        if !editing: InfoRow { label: "Network interface"; value: source.interface; }
+        if editing: EditRow {
+            label: "Network interface";
+            ComboBox {
+                model: SettingsState.edit-interfaces;
+                current-index <=> SettingsState.edit-interface;
+                horizontal-stretch: 1;
+            }
         }
 
         if type != 3 && !editing: InfoRow { label: "Max streams"; value: source.max-streams == "" ? "1" : source.max-streams; }
@@ -221,6 +236,66 @@ component SourceTile inherits Rectangle {
                 text <=> SettingsState.edit-password;
             }
         }
+        // The MAC address is what logs in to a portal, so it's hidden like
+        // a password.
+        if type == 5 && !editing: HorizontalLayout {
+            spacing: 12px;
+            Text {
+                text: "MAC address";
+                width: 150px;
+                color: Theme.text-secondary;
+                vertical-alignment: center;
+            }
+            Text {
+                text: root.show-password ? source.mac-address : "******";
+                color: Theme.text-primary;
+                vertical-alignment: center;
+            }
+            Rectangle {
+                width: 28px;
+                height: 28px;
+                TouchArea {
+                    clicked => { root.show-password = !root.show-password; }
+                }
+                Icon {
+                    data: root.show-password ? Icons.eye : Icons.eye-outline;
+                    color: Theme.text-secondary;
+                    width: 18px;
+                    height: 18px;
+                }
+            }
+            Rectangle { horizontal-stretch: 1; }
+        }
+        if type == 5 && !editing && source.serial-number != "": InfoRow {
+            label: "Serial number";
+            value: root.show-password ? source.serial-number : "******";
+        }
+        if type == 5 && !editing && source.device-id != "": InfoRow {
+            label: "Device ID";
+            value: root.show-password ? source.device-id : "******";
+        }
+        if type == 5 && editing: EditRow {
+            label: "MAC address";
+            LineEdit {
+                placeholder-text: "00:1A:79:00:00:00";
+                text <=> SettingsState.edit-mac-address;
+            }
+        }
+        if type == 5 && editing: EditRow {
+            label: "Serial number";
+            LineEdit {
+                placeholder-text: "Made from the MAC address";
+                text <=> SettingsState.edit-serial-number;
+            }
+        }
+        if type == 5 && editing: EditRow {
+            label: "Device ID";
+            LineEdit {
+                placeholder-text: "Made from the MAC address";
+                text <=> SettingsState.edit-device-id;
+            }
+        }
+
         if type == 2 && !editing: InfoRow { label: "Expires"; value: source.expires; }
         if type == 2 && !editing: InfoRow { label: "Timezone"; value: source.timezone; }
 
@@ -461,7 +536,7 @@ export component SettingsView inherits Rectangle {
 
                 SettingRow {
                     label: "Network interface";
-                    hint: SettingsState.interface-warning != "" ? SettingsState.interface-warning : "The local address all traffic is sent from";
+                    hint: SettingsState.interface-warning != "" ? SettingsState.interface-warning : "The local address traffic is sent from, unless a source picks its own";
                     ComboBox {
                         model: SettingsState.interfaces;
                         current-index <=> SettingsState.interface;

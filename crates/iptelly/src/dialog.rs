@@ -1,5 +1,5 @@
-// The one modal dialog (ui/dialog.slint): messages, yes/no confirmations and
-// PIN entry.
+// The one modal dialog (ui/dialog.slint): messages, yes/no confirmations,
+// a choice between several options, and PIN entry.
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -38,6 +38,16 @@ pub fn setup(window: &AppWindow) {
     });
 
     let weak = window.as_weak();
+    state.on_chosen(move |index| {
+        let Some(window) = weak.upgrade() else { return };
+        let Some(handler) = HANDLER.with_borrow(|h| h.clone()) else {
+            return;
+        };
+        close(&window);
+        handler(&window, index.to_string());
+    });
+
+    let weak = window.as_weak();
     state.on_cancelled(move || {
         if let Some(window) = weak.upgrade() {
             close(&window);
@@ -54,6 +64,28 @@ pub fn confirm(
 ) {
     open(window, DialogKind::Confirm, title, message, confirm_label);
     HANDLER.set(Some(Rc::new(move |window, _| on_confirm(window))));
+}
+
+/// A question with a button for each of `choices` and a Cancel button.
+/// `on_choice` gets the index of the one picked. Put the suggested choice
+/// last: it's the highlighted button.
+pub fn choose(
+    window: &AppWindow,
+    title: &str,
+    message: &str,
+    choices: &[&str],
+    on_choice: impl Fn(&AppWindow, usize) + 'static,
+) {
+    open(window, DialogKind::Choice, title, message, "");
+    let labels: Vec<slint::SharedString> = choices.iter().map(|&c| c.into()).collect();
+    window
+        .global::<DialogState>()
+        .set_choices(slint::ModelRc::new(slint::VecModel::from(labels)));
+    HANDLER.set(Some(Rc::new(move |window, index| {
+        if let Ok(index) = index.parse() {
+            on_choice(window, index);
+        }
+    })));
 }
 
 /// A message with just an OK button.

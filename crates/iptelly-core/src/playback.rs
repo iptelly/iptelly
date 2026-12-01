@@ -3,12 +3,15 @@
 // command-line options; an app with its own player (on a TV, say) gets it
 // from request() and hands it to that player.
 
+use std::collections::HashMap;
+
 use anyhow::{Context, Result};
+use futures::{StreamExt, stream};
 use serde::{Deserialize, Serialize};
 
 use crate::settings::get_settings;
 use crate::types::{Channel, ChannelHttpHeaders, Settings, Source};
-use crate::{media_type, source_type, sql, xtream};
+use crate::{log, media_type, source_type, sql, stalker, xtream};
 
 #[derive(Clone, PartialEq, Debug, Default, Deserialize, Serialize)]
 pub struct PlayRequest {
@@ -37,8 +40,8 @@ pub struct PlayRequest {
 /// How to play `channel`, for an app that plays it itself.
 pub async fn request(channel: &Channel) -> Result<PlayRequest> {
     let source = get_source(channel);
-    let server = stream_server(&source).await?;
-    build(channel, &source, &get_settings()?, server.as_deref())
+    let links = links(&source, &channel_urls(channel)?).await?;
+    build(channel, &source, &get_settings()?, Some(&links))
 }
 
 pub(crate) fn get_source(channel: &Channel) -> Option<Source> {
@@ -49,19 +52,88 @@ pub(crate) fn get_source(channel: &Channel) -> Option<Source> {
     })
 }
 
-/// The server an Xtream source's channels play from, which is whichever of
-/// its servers is working. Other sources' channels keep their whole URL.
-pub async fn stream_server(source: &Option<Source>) -> Result<Option<String>> {
-    match source {
-        Some(source) if source.source_type == source_type::XTREAM => {
-            Ok(Some(xtream::stream_server(source).await?))
+/// What the stored URLs of a source's channels open as. Xtream channels keep
+/// only their path ("/live/user/pass/1.ts"), which goes on whichever of the
+/// source's servers is working. Stalker channels keep a link the portal
+/// turns into a stream URL when it's played. Other channels keep their
+/// whole URL.
+#[derive(Default)]
+pub struct Links {
+    server: Option<String>,
+    stalker: HashMap<String, String>,
+}
+
+impl Links {
+    /// The URL to open for a stored one. None for a Stalker link the portal
+    /// didn't give a stream for.
+    pub fn open(&self, url: &str) -> Option<String> {
+        if stalker::is_link(url) {
+            return self.stalker.get(url).cloned();
         }
-        _ => Ok(None),
+        Some(full_url(url, self.server.as_deref()))
     }
 }
 
-/// A channel URL as stored, ready to open: Xtream channels keep only the
-/// path ("/live/user/pass/1.ts"), so it goes on `server`.
+// Stalker episodes after the one played are asked for this many at a time.
+const STALKER_LINK_REQUESTS: usize = 4;
+
+/// What `urls`, stored URLs of the source's channels, open as. The first
+/// has to open; later ones (the rest of a season) are left out if they
+/// can't.
+pub async fn links(source: &Option<Source>, urls: &[String]) -> Result<Links> {
+    let mut links = Links::default();
+    let Some(source) = source else {
+        return Ok(links);
+    };
+    match source.source_type {
+        source_type::XTREAM => links.server = Some(xtream::stream_server(source).await?),
+        source_type::STALKER => {
+            let mut urls: Vec<String> = urls
+                .iter()
+                .filter(|url| stalker::is_link(url))
+                .cloned()
+                .collect();
+            if urls.is_empty() {
+                return Ok(links);
+            }
+            let rest = urls.split_off(1);
+            let first = urls.remove(0);
+            let stream = stalker::stream_url(source, &first).await?;
+            links.stalker.insert(first, stream);
+            let rest: Vec<(String, Result<String>)> = stream::iter(rest)
+                .map(|url| {
+                    let source = source.clone();
+                    async move {
+                        let stream = stalker::stream_url(&source, &url).await;
+                        (url, stream)
+                    }
+                })
+                .buffered(STALKER_LINK_REQUESTS)
+                .collect()
+                .await;
+            for (url, stream) in rest {
+                match stream {
+                    Ok(stream) => {
+                        links.stalker.insert(url, stream);
+                    }
+                    Err(e) => log::log(format!("Left an episode out of the playlist: {e:#}")),
+                }
+            }
+        }
+        _ => {}
+    }
+    Ok(links)
+}
+
+/// A stored URL of the source's channel, ready to open.
+pub async fn open_url(source: &Option<Source>, url: &str) -> Result<String> {
+    links(source, &[url.to_string()])
+        .await?
+        .open(url)
+        .context("The portal didn't give a link to play")
+}
+
+/// A channel URL as stored, on `server` if it's only a path.
 pub fn full_url(url: &str, server: Option<&str>) -> String {
     match server {
         Some(server) if url.starts_with('/') => format!("{server}{url}"),
@@ -72,24 +144,41 @@ pub fn full_url(url: &str, server: Option<&str>) -> String {
 /// `channel` with its URL ready to open, for anything that hands it to
 /// another program or the clipboard.
 pub async fn resolve(mut channel: Channel) -> Result<Channel> {
-    let server = stream_server(&get_source(&channel)).await?;
-    channel.url = channel.url.map(|url| full_url(&url, server.as_deref()));
+    if let Some(url) = &channel.url {
+        channel.url = Some(open_url(&get_source(&channel), url).await?);
+    }
     Ok(channel)
 }
 
-pub(crate) fn build(
-    channel: &Channel,
-    source: &Option<Source>,
-    settings: &Settings,
-    server: Option<&str>,
-) -> Result<PlayRequest> {
-    let headers = sql::get_channel_headers_by_id(channel.id.context("no channel id?")?)?;
+/// The stored URLs played for `channel`: its own, then, for an episode,
+/// the rest of its season.
+pub fn channel_urls(channel: &Channel) -> Result<Vec<String>> {
     let mut urls = vec![channel.url.clone().context("no url")?];
     if channel.episode_num.is_some() {
         urls.extend(sql::find_all_episodes_after(channel)?);
     }
-    let urls: Vec<String> = urls.iter().map(|url| full_url(url, server)).collect();
-    crate::log::log_url("Playing", &urls[0]);
+    Ok(urls)
+}
+
+/// The request for `channel`. Without `links`, its stored URLs are played
+/// as they are.
+pub(crate) fn build(
+    channel: &Channel,
+    source: &Option<Source>,
+    settings: &Settings,
+    links: Option<&Links>,
+) -> Result<PlayRequest> {
+    let headers = sql::get_channel_headers_by_id(channel.id.context("no channel id?")?)?;
+    let urls = channel_urls(channel)?;
+    let urls: Vec<String> = match links {
+        Some(links) => urls.iter().filter_map(|url| links.open(url)).collect(),
+        None => urls,
+    };
+    crate::log::log_url(
+        "Playing",
+        urls.first()
+            .context("The portal didn't give a link to play")?,
+    );
     // Catch-up/timeshift streams commonly don't start exactly on a clean
     // keyframe boundary (the server seeks into an already-recorded
     // segment), which hardware decoding tends to choke on - confirmed via
@@ -121,7 +210,17 @@ fn set_headers(
     let headers = headers.unwrap_or_default();
     request.user_agent = headers
         .user_agent
-        .or_else(|| source.as_ref().and_then(|s| s.stream_user_agent.clone()));
+        .or_else(|| source.as_ref().and_then(|s| s.stream_user_agent.clone()))
+        .or_else(|| {
+            // A portal's streams expect the box that logged in to play them.
+            let source = source.as_ref()?;
+            (source.source_type == source_type::STALKER).then(|| {
+                source
+                    .user_agent
+                    .clone()
+                    .unwrap_or_else(|| stalker::USER_AGENT.to_string())
+            })
+        });
     request.referrer = headers.referrer;
     request.origin = headers.http_origin;
     request.ignore_ssl = headers.ignore_ssl == Some(true);

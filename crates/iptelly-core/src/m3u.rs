@@ -177,7 +177,7 @@ fn commit_channel(
 
 pub async fn get_m3u8_from_link(source: Source, wipe: bool) -> Result<()> {
     let user_agent = get_user_agent_from_source(&source)?;
-    let client = &crate::utils::new_http_client(&user_agent)?;
+    let client = &crate::utils::new_http_client(&user_agent, Some(&source))?;
     let path = &get_tmp_path()?;
     // Each of the source's links in turn, until one downloads.
     crate::failover::first_working(source.id, source.urls(), |url| async move {

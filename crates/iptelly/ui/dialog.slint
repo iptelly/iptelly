@@ -19,7 +19,7 @@ export component DialogOverlay inherits Rectangle {
         }
 
         Rectangle {
-            width: min(DialogState.kind == DialogKind.error ? 640px : 460px, root.width - 48px);
+            width: min(DialogState.kind == DialogKind.error || DialogState.kind == DialogKind.choice ? 640px : 460px, root.width - 48px);
             height: content.preferred-height;
             border-radius: Theme.radius-md;
             background: Theme.surface-1;
@@ -66,7 +66,15 @@ export component DialogOverlay inherits Rectangle {
                         text: DialogState.cancel-label;
                         clicked => { DialogState.cancelled(); }
                     }
-                    Button {
+                    if DialogState.kind == DialogKind.choice: HorizontalLayout {
+                        spacing: 8px;
+                        for label[i] in DialogState.choices: Button {
+                            text: label;
+                            primary: i == DialogState.choices.length - 1;
+                            clicked => { DialogState.chosen(i); }
+                        }
+                    }
+                    if DialogState.kind != DialogKind.choice: Button {
                         text: DialogState.confirm-label;
                         primary: true;
                         clicked => { DialogState.confirmed(); }

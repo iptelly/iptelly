@@ -64,7 +64,7 @@ fn local_path(url: &str) -> Option<&str> {
 // Downloads the XMLTV file to the cache and returns its path.
 async fn download(source: &Source, url: &str) -> Result<String> {
     let user_agent = get_user_agent_from_source(source)?;
-    let client = crate::utils::new_http_client(&user_agent)?;
+    let client = crate::utils::new_http_client(&user_agent, Some(source))?;
     let fetch_start = std::time::Instant::now();
     crate::log::log_url("Downloading EPG", url);
     let mut response = client.get(url).send().await?;

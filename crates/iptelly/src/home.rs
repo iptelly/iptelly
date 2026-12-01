@@ -391,10 +391,15 @@ pub fn start(window: &AppWindow, settings: Settings, sources: Vec<Source>) {
     });
     window.global::<HomeState>().set_sort(sort as i32);
     window.set_page(Page::Home);
+    // Adult content stays unlocked until the app closes or it's locked
+    // again, so this keeps whatever the PIN last did.
     crate::spawn(
-        crate::blocking(settings::has_adult_pin),
+        async {
+            let pin_set = crate::blocking(settings::has_adult_pin).await?;
+            Ok((pin_set, api::adult_unlocked(&STATE).await))
+        },
         |window, result| match result {
-            Ok(pin_set) => set_adult_pin(window, pin_set, false),
+            Ok((pin_set, unlocked)) => set_adult_pin(window, pin_set, unlocked),
             Err(e) => crate::show_error(window, &e),
         },
     );
@@ -981,7 +986,7 @@ fn download_all(channel: Channel) {
                 crate::blocking(utils::get_download_base_path).await?
             };
             let (show, episodes) = if channel.media_type == media_type::SERIE {
-                let episodes = xtream::get_series_episodes_for_download(channel.clone()).await?;
+                let episodes = api::get_series_episodes_for_download(channel.clone()).await?;
                 let episodes = episodes
                     .into_iter()
                     .map(|e| (e.channel, e.season_name))
@@ -1104,8 +1109,7 @@ fn tile_activated(window: &AppWindow, index: usize) {
 }
 
 fn open_series(window: &AppWindow, channel: Channel) {
-    // A series' url holds its provider series id.
-    let Some(series_id) = channel.url.as_deref().and_then(|u| u.parse::<i64>().ok()) else {
+    let Some(series_id) = api::series_id(&channel).and_then(|id| i64::try_from(id).ok()) else {
         crate::show_error(window, &anyhow::anyhow!("This series has no series id"));
         return;
     };
@@ -1124,7 +1128,7 @@ fn open_series(window: &AppWindow, channel: Channel) {
     window.global::<HomeState>().set_channels_visible(false);
     let fetched = channel.clone();
     crate::spawn(
-        xtream::get_episodes(fetched),
+        api::get_episodes(fetched),
         move |window, result| match result {
             Ok(()) => {
                 with_home(|home| home.series_refreshed.insert(series_id));

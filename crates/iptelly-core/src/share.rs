@@ -39,6 +39,8 @@ pub fn share_custom_group(group: Channel, path: String) -> Result<()> {
 pub fn share_custom_source(mut source: Source, path: String) -> Result<()> {
     let id = source.id.context("No source id?")?.clone();
     source.id = None;
+    // A local address only means something on this machine.
+    source.network_interface = None;
     let to_export = ExportedSource {
         source,
         groups: sql::get_custom_groups(id)?,

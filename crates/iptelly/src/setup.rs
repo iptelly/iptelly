@@ -5,13 +5,52 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use iptelly_core::types::Source;
-use iptelly_core::{api, app_data, m3u, share, source_type, sql, xtream};
+use iptelly_core::{api, app_data, m3u, share, source_type, sql, stalker, xtream};
 use slint::{ComponentHandle, Timer, TimerMode};
 
 use crate::{AppWindow, Page, SetupState};
 
 thread_local! {
     static NAME_CHECK: RefCell<Timer> = RefCell::new(Timer::default());
+    static PROGRESS: Timer = Timer::default();
+}
+
+const PROGRESS_INTERVAL: Duration = Duration::from_millis(500);
+
+// While a Stalker portal loads, which can take minutes, shows how much it
+// has sent so far.
+fn show_progress(window: &AppWindow) {
+    let weak = window.as_weak();
+    PROGRESS.with(|timer| {
+        timer.start(TimerMode::Repeated, PROGRESS_INTERVAL, move || {
+            let Some(window) = weak.upgrade() else { return };
+            let loaded = stalker::loaded();
+            let progress = if loaded == 0 {
+                "Logging in to the portal...".to_string()
+            } else {
+                format!("{} channels, films and series so far", thousands(loaded))
+            };
+            window.global::<SetupState>().set_progress(progress.into());
+        })
+    });
+}
+
+fn stop_progress(window: &AppWindow) {
+    PROGRESS.with(Timer::stop);
+    window.global::<SetupState>().set_progress("".into());
+}
+
+// 12345 as "12,345".
+fn thousands(n: u64) -> String {
+    let digits = n.to_string();
+    let mut out = String::new();
+    for (i, digit) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(digit);
+    }
+    out
 }
 
 pub fn setup(window: &AppWindow) {
@@ -112,7 +151,17 @@ fn optional(text: &str) -> Option<String> {
 fn source_from_form(state: &SetupState) -> Source {
     let source_type = state.get_source_type() as u8;
     let has_login = source_type == source_type::XTREAM;
-    let has_url = matches!(source_type, source_type::M3U_LINK | source_type::XTREAM);
+    let has_url = matches!(
+        source_type,
+        source_type::M3U_LINK | source_type::XTREAM | source_type::STALKER
+    );
+    let stalker = |text: slint::SharedString| {
+        if source_type == source_type::STALKER {
+            optional(&text)
+        } else {
+            None
+        }
+    };
     let url = |text: slint::SharedString| if has_url { optional(&text) } else { None };
     Source {
         id: None,
@@ -152,6 +201,10 @@ fn source_from_form(state: &SetupState) -> Source {
         output_format: None,
         include_live: None,
         include_vod: None,
+        network_interface: None,
+        mac_address: stalker(state.get_mac_address()),
+        serial_number: stalker(state.get_serial_number()),
+        device_id: stalker(state.get_device_id()),
     }
 }
 
@@ -161,7 +214,133 @@ fn submit(window: &AppWindow) {
     if source.source_type == source_type::XTREAM {
         tidy_servers(&mut source);
     }
+    if source.source_type == source_type::STALKER {
+        match source
+            .mac_address
+            .as_deref()
+            .and_then(stalker::normalize_mac)
+        {
+            Some(mac) => source.mac_address = Some(mac),
+            None => {
+                crate::dialog::inform(
+                    window,
+                    "That isn't a MAC address",
+                    "A MAC address is 12 letters and numbers, usually in pairs like \
+                     00:1A:79:12:34:AB. It's on your provider's account page or the back of \
+                     the box.",
+                );
+                return;
+            }
+        }
+    }
+    if source.source_type == source_type::M3U_LINK
+        && let Some(link) = source.url.as_deref().and_then(xtream::playlist_link)
+    {
+        suggest_xtream(window, source, link);
+        return;
+    }
     add_source(window, source);
+}
+
+const PLAYLIST_LINK_TITLE: &str = "This is an Xtream Codes playlist link";
+const BASIC_PLAYLIST: &str = "It asks for the basic playlist, which has no categories, logos \
+    or EPG IDs, and can't tell series from films. Use m3u_plus to get the full playlist.";
+const XTREAM_IS_BETTER: &str = "Adding it as Xtream Codes is better still: series with their \
+    seasons, film details, catch-up and the account's expiry date.";
+
+/// For a panel's playlist link: offers to add the account as Xtream Codes
+/// instead, or, for the basic playlist, to ask for the full one.
+fn suggest_xtream(window: &AppWindow, source: Source, link: xtream::PlaylistLink) {
+    const KEEP: usize = 0;
+    let (message, choices, extended_choice, xtream_choice) = if link.extended {
+        (
+            XTREAM_IS_BETTER.to_string(),
+            vec!["Keep as M3U", "Add as Xtream Codes"],
+            None,
+            1,
+        )
+    } else {
+        (
+            format!("{BASIC_PLAYLIST}\n\n{XTREAM_IS_BETTER}"),
+            vec!["Keep as entered", "Use m3u_plus", "Add as Xtream Codes"],
+            Some(1),
+            2,
+        )
+    };
+    crate::dialog::choose(
+        window,
+        PLAYLIST_LINK_TITLE,
+        &message,
+        &choices,
+        move |window, choice| {
+            let mut source = source.clone();
+            if choice == xtream_choice {
+                as_xtream(&mut source, &link);
+            } else if Some(choice) == extended_choice {
+                ask_for_extended_playlist(&mut source);
+            } else if choice != KEEP {
+                return;
+            }
+            add_source(window, source);
+        },
+    );
+}
+
+/// An M3U source made from a panel's playlist link, as an Xtream source of
+/// the same account. Backup links keep just their servers.
+fn as_xtream(source: &mut Source, link: &xtream::PlaylistLink) {
+    source.source_type = source_type::XTREAM;
+    source.url = Some(link.server.clone());
+    source.username = Some(link.username.clone());
+    source.password = Some(link.password.clone());
+    source.use_tvg_id = None;
+    tidy_servers(source);
+}
+
+/// Each of the source's panel playlist links, asking for the full playlist.
+pub fn ask_for_extended_playlist(source: &mut Source) {
+    for url in [&mut source.url, &mut source.url_2, &mut source.url_3]
+        .into_iter()
+        .flatten()
+    {
+        *url = xtream::extended_playlist(url);
+    }
+}
+
+/// Whether the source is an M3U link to a panel's basic playlist.
+pub fn has_basic_playlist(source: &Source) -> bool {
+    source.source_type == source_type::M3U_LINK
+        && source
+            .url
+            .as_deref()
+            .and_then(xtream::playlist_link)
+            .is_some_and(|link| !link.extended)
+}
+
+/// Offers to switch a source with a panel's basic playlist to the full one.
+/// `then` gets the source, switched or not.
+pub fn offer_extended_playlist(
+    window: &AppWindow,
+    source: Source,
+    then: impl Fn(&AppWindow, Source, bool) + 'static,
+) {
+    crate::dialog::choose(
+        window,
+        PLAYLIST_LINK_TITLE,
+        &format!(
+            "{BASIC_PLAYLIST}\n\nFor series with their seasons, film details and catch-up, \
+             add the account as an Xtream Codes playlist."
+        ),
+        &["Keep as entered", "Use m3u_plus"],
+        move |window, choice| {
+            let mut source = source.clone();
+            let switched = choice == 1;
+            if switched {
+                ask_for_extended_playlist(&mut source);
+            }
+            then(window, source, switched);
+        },
+    );
 }
 
 /// Keeps just the server of each of an Xtream source's URLs
@@ -180,6 +359,9 @@ fn add_source(window: &AppWindow, mut source: Source) {
     let state = window.global::<SetupState>();
     let name_override = optional(&state.get_name());
     state.set_loading(true);
+    if source.source_type == source_type::STALKER {
+        show_progress(window);
+    }
     let name = source.name.clone();
     crate::spawn(
         async move {
@@ -200,6 +382,7 @@ fn add_source(window: &AppWindow, mut source: Source) {
                 }
                 source_type::M3U_LINK => m3u::get_m3u8_from_link(source, false).await?,
                 source_type::XTREAM => xtream::get_xtream(source, false).await?,
+                source_type::STALKER => stalker::get_stalker(source, false).await?,
                 source_type::CUSTOM => {
                     crate::blocking(move || api::add_custom_source(source.name)).await?
                 }
@@ -221,6 +404,7 @@ fn add_source(window: &AppWindow, mut source: Source) {
         },
         move |window, result: Result<bool>| {
             window.global::<SetupState>().set_loading(false);
+            stop_progress(window);
             match result {
                 Ok(false) => {}
                 Ok(true) => {
@@ -250,6 +434,9 @@ fn clear_form(window: &AppWindow) {
         SetupState::set_epg_url,
         SetupState::set_username,
         SetupState::set_password,
+        SetupState::set_mac_address,
+        SetupState::set_serial_number,
+        SetupState::set_device_id,
     ] {
         set(&state, "".into());
     }

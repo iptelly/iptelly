@@ -17,6 +17,7 @@ use anyhow::{Context, Result};
 use chrono::TimeZone;
 use chrono::Utc;
 use futures::future::join_all;
+use reqwest::Client;
 use rusqlite::Transaction;
 use serde::Deserialize;
 use serde::Serialize;
@@ -158,6 +159,64 @@ pub fn server_address(input: &str) -> Option<String> {
     origin.is_tuple().then(|| origin.ascii_serialization())
 }
 
+/// The account behind an Xtream panel's playlist link
+/// ("http://host/get.php?username=u&password=p&type=m3u").
+#[derive(Clone, PartialEq, Debug)]
+pub struct PlaylistLink {
+    pub server: String,
+    pub username: String,
+    pub password: String,
+    /// Whether it asks for the extended playlist (type=m3u_plus), whose
+    /// entries have their category, logo and EPG ID. The basic one has only
+    /// names and stream links.
+    pub extended: bool,
+}
+
+const PLAYLIST_PATH: &str = "/get.php";
+const EXTENDED_PLAYLIST: &str = "m3u_plus";
+
+/// `url` as an Xtream panel's playlist link, if it is one.
+pub fn playlist_link(url: &str) -> Option<PlaylistLink> {
+    let parsed = Url::parse(url.trim()).ok()?;
+    if !parsed.path().eq_ignore_ascii_case(PLAYLIST_PATH) {
+        return None;
+    }
+    let query = |name: &str| {
+        parsed
+            .query_pairs()
+            .find(|(key, _)| key == name)
+            .map(|(_, value)| value.into_owned())
+            .filter(|value| !value.is_empty())
+    };
+    Some(PlaylistLink {
+        server: server_address(url)?,
+        username: query("username")?,
+        password: query("password")?,
+        extended: query("type").as_deref() == Some(EXTENDED_PLAYLIST),
+    })
+}
+
+/// A panel playlist link that asks for the extended playlist, its other
+/// parameters kept. Anything else is returned as it was.
+pub fn extended_playlist(url: &str) -> String {
+    let Some(mut parsed) = playlist_link(url).and_then(|_| Url::parse(url.trim()).ok()) else {
+        return url.to_string();
+    };
+    let mut pairs: Vec<(String, String)> = parsed
+        .query_pairs()
+        .filter(|(key, _)| key != "type")
+        .map(|(key, value)| (key.into_owned(), value.into_owned()))
+        .collect();
+    // type goes after the login, where panels' own links have it.
+    let at = pairs
+        .iter()
+        .position(|(key, _)| key == "password")
+        .map_or(pairs.len(), |i| i + 1);
+    pairs.insert(at, ("type".to_string(), EXTENDED_PLAYLIST.to_string()));
+    parsed.query_pairs_mut().clear().extend_pairs(pairs);
+    parsed.to_string()
+}
+
 /// The source's servers, in the order they're tried.
 pub fn servers(source: &Source) -> Vec<String> {
     source
@@ -193,16 +252,20 @@ async fn api_call<T>(
 where
     T: serde::de::DeserializeOwned,
 {
-    let user_agent = get_user_agent_from_source(source)?;
-    let user_agent = &user_agent;
+    let client = &client_for(source)?;
     failover::first_working(source.id, servers(source), |server| async move {
         let mut url = login_url(&server, API_PATH, source)?;
         for (name, value) in args {
             url.query_pairs_mut().append_pair(name, value);
         }
-        get_xtream_http_data(url, action, user_agent).await
+        get_xtream_http_data(client, url, action).await
     })
     .await
+}
+
+// A client with the source's user agent, bound to its network interface.
+fn client_for(source: &Source) -> Result<Client> {
+    crate::utils::new_http_client(&get_user_agent_from_source(source)?, Some(source))
 }
 
 // The first of the source's servers to answer, with the account's status.
@@ -244,24 +307,19 @@ pub async fn get_xtream(mut source: Source, wipe: bool) -> Result<()> {
     // The lists below all come from the first server that answers.
     let (server, _) = connect(&source).await?;
     let url = login_url(&server, API_PATH, &source)?;
-    let user_agent = get_user_agent_from_source(&source)?;
+    let client = &client_for(&source)?;
     // A source can leave out its TV channels, or its movies and series:
     // those lists aren't downloaded, so it ends up with none of them.
     let live_on = source.include_live != Some(false);
     let vod_on = source.include_vod != Some(false);
     let fetch_start = std::time::Instant::now();
     let (live, live_cats, vods, vods_cats, series, series_cats) = join!(
-        get_xtream_list::<XtreamStream>(live_on, url.clone(), GET_LIVE_STREAMS, &user_agent),
-        get_xtream_list::<XtreamCategory>(
-            live_on,
-            url.clone(),
-            GET_LIVE_STREAM_CATEGORIES,
-            &user_agent
-        ),
-        get_xtream_list::<XtreamStream>(vod_on, url.clone(), GET_VODS, &user_agent),
-        get_xtream_list::<XtreamCategory>(vod_on, url.clone(), GET_VOD_CATEGORIES, &user_agent),
-        get_xtream_list::<XtreamStream>(vod_on, url.clone(), GET_SERIES, &user_agent),
-        get_xtream_list::<XtreamCategory>(vod_on, url.clone(), GET_SERIES_CATEGORIES, &user_agent),
+        get_xtream_list::<XtreamStream>(client, live_on, url.clone(), GET_LIVE_STREAMS),
+        get_xtream_list::<XtreamCategory>(client, live_on, url.clone(), GET_LIVE_STREAM_CATEGORIES),
+        get_xtream_list::<XtreamStream>(client, vod_on, url.clone(), GET_VODS),
+        get_xtream_list::<XtreamCategory>(client, vod_on, url.clone(), GET_VOD_CATEGORIES),
+        get_xtream_list::<XtreamStream>(client, vod_on, url.clone(), GET_SERIES),
+        get_xtream_list::<XtreamCategory>(client, vod_on, url.clone(), GET_SERIES_CATEGORIES),
     );
     // Timing is phase-level rather than per-request because the 6 calls
     // above run concurrently via join! - wall-clock time for this block is
@@ -377,10 +435,10 @@ pub async fn get_xtream(mut source: Source, wipe: bool) -> Result<()> {
 
 // A list from the panel, or an empty one without asking when it's left out.
 async fn get_xtream_list<T>(
+    client: &Client,
     include: bool,
     url: Url,
     action: &str,
-    user_agent: &String,
 ) -> Result<Vec<T>>
 where
     T: serde::de::DeserializeOwned,
@@ -388,18 +446,13 @@ where
     if !include {
         return Ok(Vec::new());
     }
-    get_xtream_http_data(url, Some(action), user_agent).await
+    get_xtream_http_data(client, url, Some(action)).await
 }
 
-async fn get_xtream_http_data<T>(
-    mut url: Url,
-    action: Option<&str>,
-    user_agent: &String,
-) -> Result<T>
+async fn get_xtream_http_data<T>(client: &Client, mut url: Url, action: Option<&str>) -> Result<T>
 where
     T: serde::de::DeserializeOwned,
 {
-    let client = crate::utils::new_http_client(user_agent)?;
     let label = match action {
         Some(action) => {
             url.query_pairs_mut().append_pair("action", action);
@@ -639,25 +692,8 @@ pub async fn get_episodes(channel: Channel) -> Result<()> {
     Ok(())
 }
 
-// Ensures the series' episodes are populated (get_episodes is idempotent -
-// skips the network call if already fetched) then returns all of them
-// across every season in one flat list, for "Download Series".
-pub async fn get_series_episodes_for_download(
-    channel: Channel,
-) -> Result<Vec<crate::types::SeriesEpisode>> {
-    let series_id: u64 = channel
-        .url
-        .clone()
-        .context("no url")?
-        .parse()
-        .context("invalid series id")?;
-    let source_id = channel.source_id.context("no source id")?;
-    get_episodes(channel).await?;
-    sql::get_series_episodes(source_id, series_id)
-}
-
-// No get_episodes() call needed here (unlike the series-level function
-// above) - a season pseudo-channel only exists on screen once its parent
+// No get_episodes() call needed here (unlike
+// api::get_series_episodes_for_download) - a season pseudo-channel only exists on screen once its parent
 // series has already been clicked into, which already fetched/populated
 // this data.
 pub fn get_season_episodes_for_download(
@@ -1053,6 +1089,10 @@ mod test_xtream {
             output_format: None,
             include_live: None,
             include_vod: None,
+            network_interface: None,
+            mac_address: None,
+            serial_number: None,
+            device_id: None,
         }
     }
 
@@ -1316,6 +1356,58 @@ mod test_xtream {
             convert_xtream_live_to_channel(stream_with_real_id, &source, media_type::SERIE, None)
                 .unwrap();
         assert_eq!(channel.tvg_id, Some("real.epg.id".to_string()));
+    }
+
+    #[test]
+    fn recognises_a_panel_playlist_link() {
+        let link = playlist_link(
+            "http://panel.example/get.php?username=me&password=pw&type=m3u&output=ts",
+        )
+        .unwrap();
+        assert_eq!(
+            link,
+            PlaylistLink {
+                server: "http://panel.example".to_string(),
+                username: "me".to_string(),
+                password: "pw".to_string(),
+                extended: false,
+            }
+        );
+        assert!(
+            playlist_link(
+                "http://panel.example:8080/get.php?username=me&password=pw&type=m3u_plus"
+            )
+            .unwrap()
+            .extended
+        );
+    }
+
+    #[test]
+    fn other_links_are_not_panel_playlists() {
+        for url in [
+            "http://example.com/playlist.m3u",
+            "http://panel.example/get.php?username=me",
+            "http://panel.example/get.php?username=&password=pw",
+            "not a url",
+        ] {
+            assert_eq!(playlist_link(url), None, "{url}");
+        }
+    }
+
+    #[test]
+    fn asks_for_the_extended_playlist() {
+        assert_eq!(
+            extended_playlist(
+                "http://panel.example/get.php?username=me&password=pw&type=m3u&output=ts"
+            ),
+            "http://panel.example/get.php?username=me&password=pw&type=m3u_plus&output=ts"
+        );
+        assert_eq!(
+            extended_playlist("http://panel.example/get.php?username=me&password=pw"),
+            "http://panel.example/get.php?username=me&password=pw&type=m3u_plus"
+        );
+        let other = "http://example.com/playlist.m3u?type=m3u";
+        assert_eq!(extended_playlist(other), other);
     }
 
     #[test]

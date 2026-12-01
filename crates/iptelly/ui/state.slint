@@ -194,11 +194,12 @@ export global HomeState {
 
 export struct SourceItem {
     name: string,
-    // SourceType numbers: M3U=0, M3U link=1, Xtream=2, Custom=3.
+    // SourceType numbers: M3U=0, M3U link=1, Xtream=2, Custom=3, Stalker=5.
     source-type: int,
     type-name: string,
     url: string,
-    // Backups for url, for M3U links and Xtream (url-2 = first backup).
+    // Backups for url, for M3U links, Xtream and Stalker (url-2 = first
+    // backup).
     url-2: string,
     url-3: string,
     user-agent: string,
@@ -206,11 +207,17 @@ export struct SourceItem {
     max-streams: string,
     username: string,
     password: string,
+    // Stalker's device.
+    mac-address: string,
+    serial-number: string,
+    device-id: string,
     expires: string,
     timezone: string,
     epg-url: string,
     epg-retention: string,
     use-tvg-id: bool,
+    // The network interface the source's traffic uses, as shown.
+    interface: string,
     refreshed: string,
     enabled: bool,
 }
@@ -265,9 +272,15 @@ export global SettingsState {
     in-out property <string> edit-max-streams;
     in-out property <string> edit-username;
     in-out property <string> edit-password;
+    in-out property <string> edit-mac-address;
+    in-out property <string> edit-serial-number;
+    in-out property <string> edit-device-id;
     in-out property <string> edit-epg-url;
     in-out property <string> edit-epg-retention;
     in-out property <bool> edit-use-tvg-id;
+    // "Same as Settings", "System default", then each network interface.
+    in-out property <[string]> edit-interfaces;
+    in-out property <int> edit-interface;
     // Set while a long operation runs; disables the buttons that start one.
     in-out property <bool> busy;
 
@@ -435,7 +448,7 @@ export global CustomState {
     callback close();
 }
 
-export enum DialogKind { none, confirm, pin, error }
+export enum DialogKind { none, confirm, pin, error, choice }
 
 // A single modal dialog, drawn over the whole window.
 export global DialogState {
@@ -448,14 +461,18 @@ export global DialogState {
     in-out property <string> pin-error;
     // The full error, for the error dialog's copyable text box.
     in-out property <string> details;
+    // A choice dialog's options, one button each in place of the confirm
+    // button. The last is the suggested one.
+    in-out property <[string]> choices;
 
     callback confirmed();
     callback cancelled();
+    callback chosen(int);
 }
 
 export global SetupState {
-    // 0 = M3U file, 1 = M3U URL, 2 = Xtream, 3 = Custom, 4 = Custom import
-    // (SourceType numbers).
+    // 0 = M3U file, 1 = M3U URL, 2 = Xtream, 3 = Custom, 4 = Custom import,
+    // 5 = Stalker (SourceType numbers).
     in-out property <int> source-type: 0;
     in-out property <string> name;
     in-out property <string> url;
@@ -466,9 +483,15 @@ export global SetupState {
     in-out property <string> epg-url;
     in-out property <string> username;
     in-out property <string> password;
+    // Stalker: the device the portal knows the account by.
+    in-out property <string> mac-address;
+    in-out property <string> serial-number;
+    in-out property <string> device-id;
     in-out property <bool> use-tvg-id;
     in-out property <bool> name-taken;
     in-out property <bool> loading;
+    // How far loading has got, when it can tell (a Stalker portal's count).
+    in-out property <string> progress;
     // False on first run (no sources yet), when there's nowhere to go back to.
     in-out property <bool> can-go-back;
 

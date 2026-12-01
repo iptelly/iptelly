@@ -75,6 +75,10 @@ fn fixture_source() -> Source {
         output_format: None,
         include_live: None,
         include_vod: None,
+        network_interface: None,
+        mac_address: None,
+        serial_number: None,
+        device_id: None,
     }
 }
 

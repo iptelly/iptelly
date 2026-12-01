@@ -86,7 +86,7 @@ fn cache_path(url: &str, max_size: u32) -> Option<PathBuf> {
 
 async fn download(url: &str) -> Result<Vec<u8>> {
     let _permit = DOWNLOADS.acquire().await?;
-    let client = iptelly_core::utils::new_http_client("IPTelly")?;
+    let client = iptelly_core::utils::new_http_client("IPTelly", None)?;
     let response = client.get(url).send().await?.error_for_status()?;
     Ok(response.bytes().await?.to_vec())
 }

@@ -17,9 +17,13 @@ pub fn log_url(what: &str, url: &str) {
     log(format!("{what}: {}", redact_url(url)));
 }
 
-/// `url` with its password hidden, since people attach the logs to bug
-/// reports: the `password` query value, and the password in Xtream stream
-/// paths ("/live/user/PASSWORD/1.ts").
+// Query values that let someone else use the account: Xtream's password,
+// and the MAC address and play token in a Stalker portal's stream links.
+const SECRET_QUERY_KEYS: [&str; 3] = ["password", "mac", "play_token"];
+
+/// `url` with its secrets hidden, since people attach the logs to bug
+/// reports: the SECRET_QUERY_KEYS query values, and the password in Xtream
+/// stream paths ("/live/user/PASSWORD/1.ts").
 pub fn redact_url(url: &str) -> String {
     let (base, query) = match url.split_once('?') {
         Some((base, query)) => (base, Some(query)),
@@ -43,7 +47,13 @@ pub fn redact_url(url: &str) -> String {
         let pairs: Vec<String> = query
             .split('&')
             .map(|pair| match pair.split_once('=') {
-                Some((key, _)) if key.eq_ignore_ascii_case("password") => format!("{key}=***"),
+                Some((key, _))
+                    if SECRET_QUERY_KEYS
+                        .iter()
+                        .any(|secret| key.eq_ignore_ascii_case(secret)) =>
+                {
+                    format!("{key}=***")
+                }
                 _ => pair.to_string(),
             })
             .collect();
@@ -120,6 +130,14 @@ mod tests {
             "http://host/timeshift/me/***/60/2026-01-01:10-00/1.m3u8"
         );
         assert_eq!(redact_url("/movie/me/secret/2.mkv"), "/movie/me/***/2.mkv");
+    }
+
+    #[test]
+    fn hides_stalker_stream_secrets() {
+        assert_eq!(
+            redact_url("http://host/play/live.php?mac=00:1A:79:00:00:01&stream=7&play_token=abc"),
+            "http://host/play/live.php?mac=***&stream=7&play_token=***"
+        );
     }
 
     #[test]

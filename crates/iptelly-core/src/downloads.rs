@@ -26,7 +26,7 @@ fn build_channel_client(
     source: &crate::types::Source,
 ) -> Result<reqwest::Client> {
     let headers = sql::get_channel_headers_by_id(channel.id.context("no channel id?")?)?;
-    let mut client = new_http_client_builder()?;
+    let mut client = new_http_client_builder(Some(source))?;
     let mut headers_map = HeaderMap::new();
     if let Some(headers) = headers.as_ref() {
         if let Some(origin) = headers.http_origin.as_ref() {
@@ -100,9 +100,8 @@ async fn probe_remote_size(channel: &Channel) -> Result<Option<i64>> {
     let source_id = channel.source_id.context("no source id")?;
     let source = sql::get_source_from_id(source_id)?;
     let client = build_channel_client(channel, &source)?;
-    let server = crate::playback::stream_server(&Some(source)).await?;
     let url =
-        crate::playback::full_url(channel.url.as_deref().context("no url")?, server.as_deref());
+        crate::playback::open_url(&Some(source), channel.url.as_deref().context("no url")?).await?;
     let response = client.get(url).header("Range", "bytes=0-0").send().await?;
     Ok(response
         .headers()
@@ -141,11 +140,11 @@ pub async fn start(
         .insert(download_id.to_string(), control_tx);
 
     let client = build_channel_client(&channel, &source)?;
-    let server = crate::playback::stream_server(&Some(source.clone())).await?;
-    let url = crate::playback::full_url(
+    let url = crate::playback::open_url(
+        &Some(source.clone()),
         channel.url.as_deref().context("no url provided")?,
-        server.as_deref(),
-    );
+    )
+    .await?;
     let name = channel.name.clone();
     let path = match path {
         Some(p) => p,

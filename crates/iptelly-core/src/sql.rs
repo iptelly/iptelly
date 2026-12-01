@@ -478,6 +478,18 @@ fn apply_migrations() -> Result<()> {
             "#,
         ),
         M::up(BACKUP_URLS_MIGRATION),
+        // The local address a source binds to, when not the one in Settings.
+        M::up("ALTER TABLE sources ADD COLUMN network_interface TEXT;"),
+        // A Stalker portal's device: its MAC address, and the serial number
+        // and device ID when the portal wants ones other than those made
+        // from the MAC.
+        M::up(
+            r#"
+              ALTER TABLE sources ADD COLUMN mac_address TEXT;
+              ALTER TABLE sources ADD COLUMN serial_number TEXT;
+              ALTER TABLE sources ADD COLUMN device_id TEXT;
+            "#,
+        ),
     ]);
     // foreign_keys can't be toggled from inside a migration itself (each
     // one already runs inside its own transaction, where SQLite silently
@@ -510,8 +522,8 @@ pub fn create_or_find_source_by_name(tx: &Transaction, source: &Source) -> Resul
         return Ok(id);
     }
     tx.execute(
-    "INSERT INTO sources (name, source_type, url, url_2, url_3, username, password, use_tvg_id, user_agent, max_streams, last_updated, epg_url) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-    params![source.name, source.source_type.clone() as u8, source.url, source.url_2, source.url_3, source.username, source.password, source.use_tvg_id, source.user_agent, source.max_streams, chrono::Utc::now().timestamp(), source.epg_url],
+    "INSERT INTO sources (name, source_type, url, url_2, url_3, username, password, use_tvg_id, user_agent, max_streams, last_updated, epg_url, network_interface, mac_address, serial_number, device_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+    params![source.name, source.source_type.clone() as u8, source.url, source.url_2, source.url_3, source.username, source.password, source.use_tvg_id, source.user_agent, source.max_streams, chrono::Utc::now().timestamp(), source.epg_url, source.network_interface, source.mac_address, source.serial_number, source.device_id],
     )?;
     Ok(tx.last_insert_rowid())
 }
@@ -538,8 +550,8 @@ pub fn import_source_full(tx: &Transaction, source: &Source) -> Result<i64> {
     tx.execute(
         r#"
         INSERT INTO sources
-          (name, source_type, url, url_2, url_3, username, password, enabled, use_tvg_id, user_agent, max_streams, stream_user_agent, last_updated, epg_url, timezone, epg_retention_days, output_format, include_live, include_vod)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          (name, source_type, url, url_2, url_3, username, password, enabled, use_tvg_id, user_agent, max_streams, stream_user_agent, last_updated, epg_url, timezone, epg_retention_days, output_format, include_live, include_vod, network_interface, mac_address, serial_number, device_id)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         "#,
         params![
             source.name,
@@ -561,6 +573,10 @@ pub fn import_source_full(tx: &Transaction, source: &Source) -> Result<i64> {
             source.output_format,
             source.include_live,
             source.include_vod,
+            source.network_interface,
+            source.mac_address,
+            source.serial_number,
+            source.device_id,
         ],
     )?;
     Ok(tx.last_insert_rowid())
@@ -2107,6 +2123,10 @@ fn row_to_source(row: &Row) -> std::result::Result<Source, rusqlite::Error> {
         output_format: row.get("output_format")?,
         include_live: row.get("include_live")?,
         include_vod: row.get("include_vod")?,
+        network_interface: row.get("network_interface")?,
+        mac_address: row.get("mac_address")?,
+        serial_number: row.get("serial_number")?,
+        device_id: row.get("device_id")?,
     })
 }
 
@@ -2174,6 +2194,10 @@ pub fn get_custom_source(name: String) -> Source {
         output_format: None,
         include_live: None,
         include_vod: None,
+        network_interface: None,
+        mac_address: None,
+        serial_number: None,
+        device_id: None,
     }
 }
 
@@ -2505,7 +2529,7 @@ pub fn update_source(source: Source) -> Result<()> {
     sql.execute(
         r#"
         UPDATE sources
-        SET username = ?, password = ?, url = ?, url_2 = ?, url_3 = ?, use_tvg_id = ?, user_agent = ?, max_streams = ?, stream_user_agent = ?, epg_url = ?, epg_retention_days = ?, output_format = ?, include_live = ?, include_vod = ?
+        SET username = ?, password = ?, url = ?, url_2 = ?, url_3 = ?, use_tvg_id = ?, user_agent = ?, max_streams = ?, stream_user_agent = ?, epg_url = ?, epg_retention_days = ?, output_format = ?, include_live = ?, include_vod = ?, network_interface = ?, mac_address = ?, serial_number = ?, device_id = ?
         WHERE id = ?"#,
         params![
             source.username,
@@ -2522,6 +2546,10 @@ pub fn update_source(source: Source) -> Result<()> {
             source.output_format,
             source.include_live,
             source.include_vod,
+            source.network_interface,
+            source.mac_address,
+            source.serial_number,
+            source.device_id,
             source.id
         ],
     )?;

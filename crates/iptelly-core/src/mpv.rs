@@ -44,8 +44,8 @@ pub async fn play(
     state: &Mutex<AppState>,
 ) -> Result<()> {
     let source = playback::get_source(&channel);
-    let server = playback::stream_server(&source).await?;
-    let args = get_play_args(&channel, record, record_path, &source, server.as_deref())?;
+    let links = playback::links(&source, &playback::channel_urls(&channel)?).await?;
+    let args = get_play_args(&channel, record, record_path, &source, Some(&links))?;
     external_player::run(&MPV_PATH, args, &channel, &source, state).await
 }
 
@@ -62,11 +62,11 @@ fn get_play_args(
     record: bool,
     record_path: Option<String>,
     source: &Option<Source>,
-    server: Option<&str>,
+    links: Option<&playback::Links>,
 ) -> Result<Vec<String>> {
     let mut args = Vec::new();
     let settings = get_settings()?;
-    let request = playback::build(channel, source, &settings, server)?;
+    let request = playback::build(channel, source, &settings, links)?;
     if !request.resume {
         args.push(ARG_NO_RESUME_PLAYBACK.to_string());
     }
@@ -84,7 +84,7 @@ fn get_play_args(
         args.push(ARG_GPU_NEXT.to_string());
         args.push(ARG_GPU_PROFILE_HIGH_QUALITY.to_string());
     }
-    if let Some(address) = settings.network_interface.as_ref() {
+    if let Some(address) = crate::utils::local_address(source.as_ref(), &settings) {
         args.push(format!(
             "{ARG_STREAM_LAVF_LOCAL_ADDR}{address}{ARG_STREAM_LAVF_INTERFACE}{address}"
         ));

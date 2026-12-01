@@ -24,19 +24,19 @@ static VLC_PATH: LazyLock<String> = LazyLock::new(|| get_bin(VLC_BIN_NAME));
 // mpv::play: no record/record_path params.
 pub async fn play(channel: Channel, state: &Mutex<AppState>) -> Result<()> {
     let source = playback::get_source(&channel);
-    let server = playback::stream_server(&source).await?;
-    let args = get_play_args(&channel, &source, server.as_deref())?;
+    let links = playback::links(&source, &playback::channel_urls(&channel)?).await?;
+    let args = get_play_args(&channel, &source, Some(&links))?;
     external_player::run(&VLC_PATH, args, &channel, &source, state).await
 }
 
 fn get_play_args(
     channel: &Channel,
     source: &Option<Source>,
-    server: Option<&str>,
+    links: Option<&playback::Links>,
 ) -> Result<Vec<String>> {
     let mut args = Vec::new();
     let settings = get_settings()?;
-    let request = playback::build(channel, source, &settings, server)?;
+    let request = playback::build(channel, source, &settings, links)?;
     args.push(ARG_PLAY_AND_EXIT.to_string());
     args.push(format!("{ARG_TITLE}{}", request.title));
     if !request.stream_caching {

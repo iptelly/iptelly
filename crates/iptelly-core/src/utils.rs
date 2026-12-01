@@ -4,7 +4,7 @@ use crate::{
     m3u,
     settings::{get_default_record_path, get_settings},
     source_type, sql,
-    types::Source,
+    types::{Settings, Source},
     xmltv, xtream,
 };
 use anyhow::{Context, Result, anyhow};
@@ -59,6 +59,7 @@ pub async fn refresh_source(source: Source) -> Result<()> {
         source_type::M3U => m3u::read_m3u8(source, true)?,
         source_type::M3U_LINK => m3u::get_m3u8_from_link(source, true).await?,
         source_type::XTREAM => xtream::get_xtream(source, true).await?,
+        source_type::STALKER => crate::stalker::get_stalker(source, true).await?,
         source_type::CUSTOM => {}
         _ => return Err(anyhow!("invalid source_type")),
     }
@@ -336,25 +337,44 @@ pub fn get_network_interfaces() -> Result<Vec<NetworkInterface>> {
     Ok(interfaces)
 }
 
+/// A source's network_interface when it uses no particular address, even
+/// though Settings > Network interface has one.
+pub const SYSTEM_INTERFACE: &str = "system";
+
+/// The local IP address `source`'s traffic binds to: the source's own, or
+/// else the one in Settings > Network interface. None lets the system pick,
+/// which a source asks for with SYSTEM_INTERFACE.
+pub fn local_address(source: Option<&Source>, settings: &Settings) -> Option<String> {
+    fn set(address: Option<&str>) -> Option<&str> {
+        address.map(str::trim).filter(|address| !address.is_empty())
+    }
+    match set(source.and_then(|s| s.network_interface.as_deref())) {
+        Some(SYSTEM_INTERFACE) => None,
+        Some(address) => Some(address.to_string()),
+        None => set(settings.network_interface.as_deref()).map(str::to_string),
+    }
+}
+
 /// Binds to a specific, literal IP address. Note this doesn't get re-resolved:
 /// if the address changes (e.g. a VPN reconnects with a new IP), requests will
-/// fail until the user re-selects the new address in Settings.
+/// fail until the user re-selects the new address.
 fn bind_to_address(builder: ClientBuilder, address: &str) -> Result<ClientBuilder> {
-    let ip: IpAddr = address.parse().with_context(|| {
-        format!("Invalid IP address '{address}' in Settings > Network interface")
-    })?;
+    let ip: IpAddr = address
+        .parse()
+        .with_context(|| format!("Invalid network interface address '{address}'"))?;
     Ok(builder.local_address(ip))
 }
 
-/// Base builder for every outgoing HTTP client in the app. Binds to the
-/// user's configured IP address (Settings > Network interface), if any.
+/// Base builder for every outgoing HTTP client in the app, bound to
+/// `source`'s network interface (see local_address()). Requests that
+/// belong to no source pass None and use the one in Settings.
 ///
 /// A short connect_timeout is set because a connection bound to an address
 /// without a working route to the destination (e.g. a split-tunnel VPN)
 /// doesn't fail fast on its own; the connection just hangs until the OS gives up.
-pub fn new_http_client_builder() -> Result<ClientBuilder> {
+pub fn new_http_client_builder(source: Option<&Source>) -> Result<ClientBuilder> {
     let mut builder = Client::builder().connect_timeout(Duration::from_secs(10));
-    if let Some(address) = get_settings()?.network_interface {
+    if let Some(address) = local_address(source, &get_settings()?) {
         builder = bind_to_address(builder, &address)?;
     }
     Ok(builder)
@@ -365,8 +385,10 @@ pub fn new_http_client_builder() -> Result<ClientBuilder> {
 // case in one call. download() still builds on new_http_client_builder()
 // directly since it also conditionally sets default_headers/
 // danger_accept_invalid_certs and its user agent is optional.
-pub fn new_http_client(user_agent: &str) -> Result<Client> {
-    Ok(new_http_client_builder()?.user_agent(user_agent).build()?)
+pub fn new_http_client(user_agent: &str, source: Option<&Source>) -> Result<Client> {
+    Ok(new_http_client_builder(source)?
+        .user_agent(user_agent)
+        .build()?)
 }
 
 pub fn serialize_to_file<T: Serialize>(obj: T, path: String) -> Result<()> {
@@ -540,5 +562,63 @@ mod test_utils {
         ] {
             assert_eq!(get_extension(url.to_string()), expected, "{url}");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::local_address;
+    use crate::types::Settings;
+
+    fn settings(network_interface: Option<&str>) -> Settings {
+        let mut settings: Settings = serde_json::from_str("{}").unwrap();
+        settings.network_interface = network_interface.map(str::to_string);
+        settings
+    }
+
+    fn source(network_interface: Option<&str>) -> crate::types::Source {
+        let mut source = crate::sql::get_custom_source("interface".to_string());
+        source.network_interface = network_interface.map(str::to_string);
+        source
+    }
+
+    #[test]
+    fn a_source_interface_takes_the_place_of_the_setting() {
+        assert_eq!(
+            local_address(
+                Some(&source(Some("10.0.0.2"))),
+                &settings(Some("192.168.1.2"))
+            ),
+            Some("10.0.0.2".to_string())
+        );
+    }
+
+    #[test]
+    fn a_source_without_one_uses_the_setting() {
+        assert_eq!(
+            local_address(Some(&source(None)), &settings(Some("192.168.1.2"))),
+            Some("192.168.1.2".to_string())
+        );
+        assert_eq!(
+            local_address(None, &settings(Some("192.168.1.2"))),
+            Some("192.168.1.2".to_string())
+        );
+    }
+
+    #[test]
+    fn neither_lets_the_system_choose() {
+        assert_eq!(local_address(Some(&source(None)), &settings(None)), None);
+        assert_eq!(local_address(None, &settings(Some("  "))), None);
+    }
+
+    #[test]
+    fn a_source_can_ask_for_the_system_default() {
+        assert_eq!(
+            local_address(
+                Some(&source(Some(super::SYSTEM_INTERFACE))),
+                &settings(Some("192.168.1.2"))
+            ),
+            None
+        );
     }
 }
